@@ -28,21 +28,53 @@ int ds4_gpu_ergo_bind_device(int device) {
 
 int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,
                          uint32_t type, uint32_t width, uint32_t rows, uint32_t batch) {
-    if (!width || !rows || !batch || width > UINT32_MAX / 2 || (type != 30 && type != 16 && type != 10) ||
-        (type != 30 && width % 256))
+    if (!width || !rows || !batch || width > UINT32_MAX / 2)
         return 0;
-    uint32_t stride = type == 30 ? width * 2 : width / 256 * (type == 16 ? 66 : 84);
+    uint32_t stride = 0;
+    if (type == 30) {
+        stride = width * 2;
+    } else if (type == 8) {
+        if (width % 32)
+            return 0;
+        stride = (width / 32) * 34;
+    } else if (type == 3) {
+        if (width % 32)
+            return 0;
+        stride = (width / 32) * 20;
+    } else if (type == 16 || type == 10) {
+        if (width % 256)
+            return 0;
+        stride = (width / 256) * (type == 16 ? 66 : 84);
+    } else {
+        return 0;
+    }
     if (ds4_gpu_tensor_bytes(weight) < (uint64_t)stride * rows ||
         ds4_gpu_tensor_bytes(input) / sizeof(float) < (uint64_t)width * batch ||
         ds4_gpu_tensor_bytes(out) / sizeof(float) < (uint64_t)rows * batch)
         return 0;
 #ifdef __OBJC__
     @autoreleasepool {
+        bool mpp_type = (type == 30 || type == 16 || type == 10);
         bool use_matrix =
-            batch >= 16 && rows % 64 == 0 && width % 32 == 0 && ds4_gpu_mpp_available();
+            mpp_type && batch >= 16 && rows % 64 == 0 && width % 32 == 0 && ds4_gpu_mpp_available();
+        bool use_simdgroup_mm = !use_matrix && batch >= 12 && width % 32 == 0;
         const char *name = "kernel_ergo_project";
-        if (use_matrix)
+        uint32_t vec_groups = 0;
+        uint32_t grid_x = (uint32_t)(((uint64_t)rows + 3) / 4);
+        uint32_t grid_y = batch;
+        if (use_matrix) {
             name = type == 30 ? "kernel_ergo_bf16_mm" : "kernel_ergo_quant_mm";
+            grid_x = rows / 64;
+            grid_y = (batch + 31) / 32;
+        } else if (use_simdgroup_mm) {
+            name = "kernel_ergo_mm_simdgroup";
+            grid_x = (rows + 63) / 64;
+            grid_y = (batch + 31) / 32;
+        } else if (batch >= 4) {
+            name = "kernel_ergo_project4";
+            vec_groups = batch / 4;
+            grid_y = vec_groups + (batch - 4 * vec_groups);
+        }
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(name);
         if (!pipeline || pipeline.threadExecutionWidth != 32)
             return 0;
@@ -55,16 +87,15 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         [enc setBuffer:ds4_gpu_tensor_buffer(out) offset:ds4_gpu_tensor_offset(out) atIndex:0];
         [enc setBuffer:ds4_gpu_tensor_buffer(weight) offset:ds4_gpu_tensor_offset(weight) atIndex:1];
         [enc setBuffer:ds4_gpu_tensor_buffer(input) offset:ds4_gpu_tensor_offset(input) atIndex:2];
-        uint32_t p[] = {type, width, rows, stride, batch};
+        uint32_t p[] = {type, width, rows, stride, batch, vec_groups};
         [enc setBytes:p length:sizeof(p) atIndex:3];
-        MTLSize groups = use_matrix ? MTLSizeMake(rows / 64, (batch + 31) / 32, 1)
-                                    : MTLSizeMake(((uint64_t)rows + 3) / 4, batch, 1);
+        MTLSize groups = MTLSizeMake(grid_x, grid_y, 1);
         [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo projection");
     }
 #else
-    if (type != 30 && batch >= 8 && rows % 32 == 0) {
+    if ((type == 16 || type == 10) && batch >= 8 && rows % 32 == 0) {
         float *y = (float *)out->ptr;
         const unsigned char *w = (const unsigned char *)weight->ptr;
         const float *x = (const float *)input->ptr;
@@ -74,7 +105,7 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
     if (type == 30 && g_cublas_ready)
         return ds4_bf16_matmul_buffer(out, weight->ptr, input, width, rows, batch, rows >= 256 ? 3 : 8);
 #ifndef __HIPCC__
-    if (type != 30 && batch >= 4) {
+    if (batch >= 4) {
         unsigned quads = batch / 4;
         kernel_ergo_project4<<<dim3(((uint64_t)rows + 3) / 4, batch - 3 * quads), 128>>>(
             (float *)out->ptr, (const unsigned char *)weight->ptr, (const float *)input->ptr, type, width,

@@ -1,0 +1,6 @@
+You are a systems engineer optimizing a lock-free multi-producer ring buffer in C11 for Apple Silicon (ARM64).
+Review the following requirements and write a complete, production-ready header-only implementation (`spsc_ring.h`) plus a short analysis of memory ordering choices:
+1. Power-of-two capacity with cache-line padding (128 bytes on Apple Silicon) to eliminate false sharing between head and tail indices.
+2. Acquire/release atomics (`memory_order_acquire`, `memory_order_release`, `memory_order_relaxed`) with zero unnecessary `seq_cst` fences.
+3. Batched `push_many` and `pop_many` operations that update the shared atomic index only once per batch.
+4. A clean explanation of why `acquire` on the consumer's load of `tail` pairs with `release` on the producer's store of `tail`, and what breaks on ARM64 if `relaxed` is used instead.
