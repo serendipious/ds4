@@ -84,6 +84,7 @@
 /tests/test_linux_memory
 /tests/test_rocm_memory
 /tests/test_qwen4_kernels
+/tests/test_qwen4_dual_tier
 /tests/test_qwen4_cuda
 /tests/test_qwen4_cuda_production
 /tests/test_qwen4_rocm

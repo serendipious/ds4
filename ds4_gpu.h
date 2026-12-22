@@ -3857,6 +3857,21 @@ int ds4_gpu_qwen4_moe_mm_down_tensor(
  * ownership. Cache overflow and off-size layers use explicit owned SSD reads,
  * never mapped routed weights. Returns zero on invalid input or I/O failure. */
 #ifdef __APPLE__
+struct ds4_dual_tier;
+int ds4_gpu_qwen4_dt_init(const struct ds4_dual_tier *dt);
+int ds4_gpu_qwen4_dt_moe_tensor(
+        ds4_gpu_tensor *blk, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *shared_gate, const ds4_gpu_tensor *sh_out,
+        ds4_gpu_tensor *R, const ds4_gpu_tensor *inj,
+        const struct ds4_dual_tier *dt, uint32_t il,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t n_hc);
+int ds4_gpu_qwen4_dt_moe_grouped_tensor(
+        ds4_gpu_tensor *mid, ds4_gpu_tensor *part, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const struct ds4_dual_tier *dt, uint32_t il,
+        uint32_t n_tokens, uint32_t n_slots);
+void ds4_gpu_qwen4_dt_release(const struct ds4_dual_tier *dt);
 int ds4_gpu_qwen4_moe_stream_tensor(
         ds4_gpu_tensor *mid, ds4_gpu_tensor *part, const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *selected, const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,

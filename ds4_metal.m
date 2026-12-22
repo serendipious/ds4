@@ -23,6 +23,7 @@
 #include <objc/runtime.h>
 
 #include "ds4.h"
+#include "ds4_dual_tier.h"
 #include "ds4_gpu.h"
 #include "ds4_image.h"
 #include "ds4_metal_device.h"
@@ -51618,6 +51619,10 @@ enum {
     QWEN4_K_MOE_MID_Q4K_GROUPED,
     QWEN4_K_MOE_DOWN_MXFP4_GROUPED,
     QWEN4_K_MOE_DOWN_Q4K_GROUPED,
+    QWEN4_K_DT_GU_SILU_V9,
+    QWEN4_K_DT_DOWN_REDUCE_V9,
+    QWEN4_K_DT_GU_GROUPED_V11,
+    QWEN4_K_DT_DOWN_GROUPED_V11,
     QWEN4_K_MOE_REDUCE,
     QWEN4_K_HC_COMBINE_NORM,
     QWEN4_K_ARGMAX,
@@ -51749,6 +51754,10 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_mid_q4k_grouped",
     "kernel_qwen4_moe_down_mxfp4_grouped",
     "kernel_qwen4_moe_down_q4k_grouped",
+    "kernel_qwen4_dt_gu_silu_v9",
+    "kernel_qwen4_dt_down_reduce_v9",
+    "kernel_qwen4_dt_gu_grouped_v11",
+    "kernel_qwen4_dt_down_grouped_v11",
     "kernel_qwen4_moe_reduce",
     "kernel_qwen4_hc_combine_norm_f16",
     "kernel_qwen4_argmax",
@@ -53416,6 +53425,293 @@ int ds4_gpu_qwen4_moe_down_grouped_tensor(
     return qwen4_dispatch(q4k ? QWEN4_K_MOE_DOWN_Q4K_GROUPED : QWEN4_K_MOE_DOWN_MXFP4_GROUPED, &args, sizeof(args), b, 6,
                           MTLSizeMake((out_dim + rows_per_tg - 1) / rows_per_tg, n_slots, n_tokens),
                           MTLSizeMake(32u * nsg, 1, 1), 0);
+}
+
+/* Single-token routed down rows with kernel_qwen4_moe_reduce folded in (see
+ * kernel_qwen4_moe_down_reduce); same outputs as moe_down + moe_reduce. */
+
+typedef struct {
+    uint32_t n_tokens, top_k, in_dim, out_dim;
+    uint32_t k_bytes, n_experts, n_hc, record_bytes;
+    uint32_t h_off_a, h_off_sa, h_off_ba;
+    uint32_t h_off_b, h_off_sb, h_off_bb;
+    uint32_t list_cap, pad1;
+    uint64_t s_off_a, s_off_sa, s_off_b, s_off_sb;
+} qwen4_dt_args;
+_Static_assert(sizeof(qwen4_dt_args) == 96u, "Qwen Dual-Tier host/Metal argument layout");
+
+typedef struct {
+    const struct ds4_dual_tier *owner;
+    uint32_t n_layers;
+    id<MTLBuffer> shadow[64];
+    id<MTLBuffer> hot[64];
+    id<MTLBuffer> slot_map[64];
+    id<MTLBuffer> hit_hist;
+    id<MTLBuffer> lut_h4;
+#if TARGET_OS_OSX
+    id<MTLResidencySet> residency_set API_AVAILABLE(macos(15.0));
+    int residency_added_to_queue;
+#endif
+} qwen4_dt_metal_cache;
+
+static qwen4_dt_metal_cache g_qwen4_dt_cache;
+
+void ds4_gpu_qwen4_dt_release(const struct ds4_dual_tier *dt) {
+    if (!dt || g_qwen4_dt_cache.owner != dt) return;
+#if TARGET_OS_OSX
+    if (@available(macOS 15.0, *)) {
+        if (g_qwen4_dt_cache.residency_set) {
+            if (g_qwen4_dt_cache.residency_added_to_queue && g_queue &&
+                [g_queue respondsToSelector:@selector(removeResidencySet:)]) {
+                [g_queue removeResidencySet:g_qwen4_dt_cache.residency_set];
+            }
+            [g_qwen4_dt_cache.residency_set endResidency];
+            [g_qwen4_dt_cache.residency_set removeAllAllocations];
+            g_qwen4_dt_cache.residency_set = nil;
+        }
+        g_qwen4_dt_cache.residency_added_to_queue = 0;
+    }
+#endif
+    for (uint32_t i = 0; i < 64u; i++) {
+        g_qwen4_dt_cache.shadow[i]   = nil;
+        g_qwen4_dt_cache.hot[i]      = nil;
+        g_qwen4_dt_cache.slot_map[i] = nil;
+    }
+    g_qwen4_dt_cache.hit_hist = nil;
+    g_qwen4_dt_cache.lut_h4   = nil;
+    g_qwen4_dt_cache.n_layers = 0u;
+    g_qwen4_dt_cache.owner    = NULL;
+}
+
+static int qwen4_dt_ensure_buffers(const struct ds4_dual_tier *dt, uint32_t il,
+                                   const ds4_dual_tier_layer_view *v) {
+    if (il >= 64u || !g_device) return 0;
+    if (g_qwen4_dt_cache.owner == dt && g_qwen4_dt_cache.shadow[il] != nil) {
+        return 1;
+    }
+    if (g_qwen4_dt_cache.owner != dt) {
+        if (g_qwen4_dt_cache.owner) ds4_gpu_qwen4_dt_release(g_qwen4_dt_cache.owner);
+        g_qwen4_dt_cache.owner = dt;
+        g_qwen4_dt_cache.n_layers = ds4_dual_tier_n_layers(dt);
+    }
+    /* Initialize ALL layers up front and register one MTLResidencySet on g_queue
+     * so Metal does not re-validate 30+ GiB of shared buffers on every commit. */
+    const uint32_t n_layers = g_qwen4_dt_cache.n_layers;
+    if (!g_qwen4_dt_cache.hit_hist) {
+        g_qwen4_dt_cache.hit_hist = [g_device newBufferWithBytesNoCopy:v->hit_hist_base
+                                                                length:(NSUInteger)v->hit_hist_bytes
+                                                               options:MTLResourceStorageModeShared
+                                                           deallocator:nil];
+        if (!g_qwen4_dt_cache.hit_hist) return 0;
+    }
+    if (!g_qwen4_dt_cache.lut_h4) {
+        g_qwen4_dt_cache.lut_h4 = [g_device newBufferWithBytesNoCopy:(void *)v->lut_h4
+                                                              length:(NSUInteger)v->lut_h4_bytes
+                                                             options:MTLResourceStorageModeShared
+                                                         deallocator:nil];
+        if (!g_qwen4_dt_cache.lut_h4) return 0;
+    }
+    for (uint32_t l = 0; l < n_layers; l++) {
+        ds4_dual_tier_layer_view lv;
+        if (!ds4_dual_tier_layer_info(dt, l, &lv)) return 0;
+        if (!g_qwen4_dt_cache.shadow[l]) {
+            g_qwen4_dt_cache.shadow[l] = [g_device newBufferWithBytesNoCopy:(void *)lv.shadow_map
+                                                                     length:(NSUInteger)lv.shadow_map_bytes
+                                                                    options:ds4_gpu_model_resource_options()
+                                                                deallocator:nil];
+            if (!g_qwen4_dt_cache.shadow[l]) return 0;
+        }
+        if (!g_qwen4_dt_cache.hot[l]) {
+            g_qwen4_dt_cache.hot[l] = [g_device newBufferWithBytesNoCopy:lv.hot_slab
+                                                                  length:(NSUInteger)lv.hot_slab_bytes
+                                                                 options:MTLResourceStorageModeShared
+                                                             deallocator:nil];
+            if (!g_qwen4_dt_cache.hot[l]) return 0;
+        }
+        if (!g_qwen4_dt_cache.slot_map[l]) {
+            g_qwen4_dt_cache.slot_map[l] = [g_device newBufferWithBytesNoCopy:lv.slot_map
+                                                                       length:(NSUInteger)lv.slot_map_bytes
+                                                                      options:MTLResourceStorageModeShared
+                                                                  deallocator:nil];
+            if (!g_qwen4_dt_cache.slot_map[l]) return 0;
+        }
+    }
+#if TARGET_OS_OSX
+    if (@available(macOS 15.0, *)) {
+        if (!g_qwen4_dt_cache.residency_set && getenv("DS4_METAL_NO_RESIDENCY") == NULL) {
+            MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+            desc.label = @"ds4_dual_tier";
+            desc.initialCapacity = (NSUInteger)(n_layers * 3u + 2u);
+            NSError *error = nil;
+            g_qwen4_dt_cache.residency_set = [g_device newResidencySetWithDescriptor:desc error:&error];
+            if (g_qwen4_dt_cache.residency_set) {
+                [g_qwen4_dt_cache.residency_set addAllocation:g_qwen4_dt_cache.hit_hist];
+                [g_qwen4_dt_cache.residency_set addAllocation:g_qwen4_dt_cache.lut_h4];
+                for (uint32_t l = 0; l < n_layers; l++) {
+                    [g_qwen4_dt_cache.residency_set addAllocation:g_qwen4_dt_cache.shadow[l]];
+                    [g_qwen4_dt_cache.residency_set addAllocation:g_qwen4_dt_cache.hot[l]];
+                    [g_qwen4_dt_cache.residency_set addAllocation:g_qwen4_dt_cache.slot_map[l]];
+                }
+                [g_qwen4_dt_cache.residency_set commit];
+                [g_qwen4_dt_cache.residency_set requestResidency];
+                if (getenv("DS4_METAL_DISABLE_QUEUE_RESIDENCY_SET") == NULL &&
+                    g_queue && [g_queue respondsToSelector:@selector(addResidencySet:)]) {
+                    [g_queue addResidencySet:g_qwen4_dt_cache.residency_set];
+                    g_qwen4_dt_cache.residency_added_to_queue = 1;
+                }
+            }
+        }
+    }
+#endif
+    return 1;
+}
+
+int ds4_gpu_qwen4_dt_init(const struct ds4_dual_tier *dt) {
+    if (!dt) return 1;
+    ds4_dual_tier_layer_view v;
+    if (!ds4_dual_tier_layer_info(dt, 0u, &v)) return 0;
+    return qwen4_dt_ensure_buffers(dt, 0u, &v);
+}
+
+int ds4_gpu_qwen4_dt_moe_tensor(
+        ds4_gpu_tensor *blk, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *shared_gate, const ds4_gpu_tensor *sh_out,
+        ds4_gpu_tensor *R, const ds4_gpu_tensor *inj,
+        const struct ds4_dual_tier *dt, uint32_t il,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t n_hc) {
+    ds4_dual_tier_layer_view v;
+    if (!dt || !ds4_dual_tier_layer_info(dt, il, &v)) return 0;
+    if (n_tokens == 0u || n_slots == 0u || (v.hidden_size % 160u) != 0u || (v.ff_dim % 160u) != 0u) return 0;
+    if (!qwen4_dt_ensure_buffers(dt, il, &v)) return 0;
+
+    const uint32_t H = v.hidden_size;
+    const uint32_t I = v.ff_dim;
+    const uint32_t P = n_tokens * n_slots;
+
+    /* 1. Fused Gate + Up + SiLU (V9 unified Q4 hot + trit5 shadow) */
+    qwen4_dt_args gu_args = {
+        n_tokens, n_slots, H, I, H / 5u, v.n_experts, 0u, v.record_bytes,
+        v.h_off_wg, v.h_off_sg, v.h_off_bg,
+        v.h_off_wu, v.h_off_su, v.h_off_bu,
+        0u, 0u,
+        v.s_off_wg, v.s_off_sg, v.s_off_wu, v.s_off_su
+    };
+    qwen4_bind b_gu[8];
+    if (!qwen4_bind_tensor(&b_gu[0], x, (uint64_t)n_tokens * H * sizeof(float), "dt x") ||
+        !qwen4_bind_tensor(&b_gu[1], selected, (uint64_t)P * sizeof(int32_t), "dt selected") ||
+        !qwen4_bind_tensor(&b_gu[6], mid, (uint64_t)P * I * sizeof(float), "dt mid")) {
+        return 0;
+    }
+    b_gu[2] = (qwen4_bind){ g_qwen4_dt_cache.slot_map[il], 0u };
+    b_gu[3] = (qwen4_bind){ g_qwen4_dt_cache.hot[il], 0u };
+    b_gu[4] = (qwen4_bind){ g_qwen4_dt_cache.shadow[il], 0u };
+    b_gu[5] = (qwen4_bind){ g_qwen4_dt_cache.lut_h4, 0u };
+    b_gu[7] = (qwen4_bind){ g_qwen4_dt_cache.hit_hist, (NSUInteger)v.hit_hist_offset };
+
+    if (!qwen4_dispatch(QWEN4_K_DT_GU_SILU_V9, &gu_args, sizeof(gu_args), b_gu, 8,
+                        MTLSizeMake(1, (I + 15u) / 16u, P), MTLSizeMake(128, 1, 1), 0)) {
+        return 0;
+    }
+
+    /* 2. Fused Down + top-K Reduce + Shared Gated Add + HC Residual Combine */
+    qwen4_dt_args dn_args = {
+        n_tokens, n_slots, I, H, I / 5u, v.n_experts, R ? n_hc : 0u, v.record_bytes,
+        v.h_off_wd, v.h_off_sd, v.h_off_bd,
+        0u, 0u, 0u,
+        0u, 0u,
+        v.s_off_wd, v.s_off_sd, 0u, 0u
+    };
+    qwen4_bind b_dn[12];
+    if (!qwen4_bind_tensor(&b_dn[0], mid, (uint64_t)P * I * sizeof(float), "dt dn mid") ||
+        !qwen4_bind_tensor(&b_dn[1], selected, (uint64_t)P * sizeof(int32_t), "dt dn selected") ||
+        !qwen4_bind_tensor(&b_dn[2], weights, (uint64_t)P * sizeof(float), "dt dn weights") ||
+        !qwen4_bind_tensor(&b_dn[3], shared_gate, (uint64_t)n_tokens * sizeof(float), "dt dn sh_gate") ||
+        !qwen4_bind_tensor(&b_dn[4], sh_out, (uint64_t)n_tokens * H * sizeof(float), "dt dn sh_out") ||
+        !qwen4_bind_tensor(&b_dn[9], blk, (uint64_t)n_tokens * H * sizeof(float), "dt dn blk")) {
+        return 0;
+    }
+    b_dn[5] = (qwen4_bind){ g_qwen4_dt_cache.slot_map[il], 0u };
+    b_dn[6] = (qwen4_bind){ g_qwen4_dt_cache.hot[il], 0u };
+    b_dn[7] = (qwen4_bind){ g_qwen4_dt_cache.shadow[il], 0u };
+    b_dn[8] = (qwen4_bind){ g_qwen4_dt_cache.lut_h4, 0u };
+    if (R) {
+        if (!qwen4_bind_tensor(&b_dn[10], R, (uint64_t)n_tokens * H * n_hc * sizeof(float), "dt dn R") ||
+            !qwen4_bind_tensor(&b_dn[11], inj, (uint64_t)n_tokens * n_hc * DS4_QWEN4_HC_CHUNKS * n_hc * sizeof(float), "dt dn inj")) {
+            return 0;
+        }
+    } else {
+        b_dn[10] = b_dn[9];
+        b_dn[11] = b_dn[2];
+    }
+
+    return qwen4_dispatch(QWEN4_K_DT_DOWN_REDUCE_V9, &dn_args, sizeof(dn_args), b_dn, 12,
+                          MTLSizeMake(1, (H + 7u) / 8u, n_tokens), MTLSizeMake(32, 1, 1), 0);
+}
+
+int ds4_gpu_qwen4_dt_moe_grouped_tensor(
+        ds4_gpu_tensor *mid, ds4_gpu_tensor *part, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
+        const struct ds4_dual_tier *dt, uint32_t il,
+        uint32_t n_tokens, uint32_t n_slots) {
+    ds4_dual_tier_layer_view v;
+    if (!dt || !ds4_dual_tier_layer_info(dt, il, &v)) return 0;
+    if (n_tokens == 0u || n_slots == 0u || list_cap == 0u ||
+        (v.hidden_size % 160u) != 0u || (v.ff_dim % 160u) != 0u) return 0;
+    if (!qwen4_dt_ensure_buffers(dt, il, &v)) return 0;
+
+    const uint32_t H = v.hidden_size;
+    const uint32_t I = v.ff_dim;
+    const uint32_t P = n_tokens * n_slots;
+
+    /* 1. Expert-grouped Gate + Up + SiLU (4-token weight reuse in registers) */
+    qwen4_dt_args gu_args = {
+        n_tokens, n_slots, H, I, H / 5u, v.n_experts, 0u, v.record_bytes,
+        v.h_off_wg, v.h_off_sg, v.h_off_bg,
+        v.h_off_wu, v.h_off_su, v.h_off_bu,
+        list_cap, 0u,
+        v.s_off_wg, v.s_off_sg, v.s_off_wu, v.s_off_su
+    };
+    qwen4_bind b_gu[9];
+    if (!qwen4_bind_tensor(&b_gu[0], x, (uint64_t)n_tokens * H * sizeof(float), "dt g x") ||
+        !qwen4_bind_tensor(&b_gu[1], lists, (uint64_t)v.n_experts * list_cap * sizeof(int32_t), "dt g lists") ||
+        !qwen4_bind_tensor(&b_gu[2], counts, (uint64_t)v.n_experts * sizeof(int32_t), "dt g counts") ||
+        !qwen4_bind_tensor(&b_gu[7], mid, (uint64_t)P * I * sizeof(float), "dt g mid")) {
+        return 0;
+    }
+    b_gu[3] = (qwen4_bind){ g_qwen4_dt_cache.slot_map[il], 0u };
+    b_gu[4] = (qwen4_bind){ g_qwen4_dt_cache.hot[il], 0u };
+    b_gu[5] = (qwen4_bind){ g_qwen4_dt_cache.shadow[il], 0u };
+    b_gu[6] = (qwen4_bind){ g_qwen4_dt_cache.lut_h4, 0u };
+    b_gu[8] = (qwen4_bind){ g_qwen4_dt_cache.hit_hist, (NSUInteger)v.hit_hist_offset };
+
+    if (!qwen4_dispatch(QWEN4_K_DT_GU_GROUPED_V11, &gu_args, sizeof(gu_args), b_gu, 9,
+                        MTLSizeMake(1, (I + 15u) / 16u, v.n_experts), MTLSizeMake(128, 1, 1), 0)) {
+        return 0;
+    }
+
+    /* 2. Expert-grouped Down-Projection writing part[p * H + out_row] */
+    qwen4_dt_args dn_args = {
+        n_tokens, n_slots, I, H, I / 5u, v.n_experts, 0u, v.record_bytes,
+        v.h_off_wd, v.h_off_sd, v.h_off_bd,
+        0u, 0u, 0u,
+        list_cap, 0u,
+        v.s_off_wd, v.s_off_sd, 0u, 0u
+    };
+    qwen4_bind b_dn[8];
+    if (!qwen4_bind_tensor(&b_dn[0], mid, (uint64_t)P * I * sizeof(float), "dt gd mid") ||
+        !qwen4_bind_tensor(&b_dn[1], lists, (uint64_t)v.n_experts * list_cap * sizeof(int32_t), "dt gd lists") ||
+        !qwen4_bind_tensor(&b_dn[2], counts, (uint64_t)v.n_experts * sizeof(int32_t), "dt gd counts") ||
+        !qwen4_bind_tensor(&b_dn[7], part, (uint64_t)P * H * sizeof(float), "dt gd part")) {
+        return 0;
+    }
+    b_dn[3] = (qwen4_bind){ g_qwen4_dt_cache.slot_map[il], 0u };
+    b_dn[4] = (qwen4_bind){ g_qwen4_dt_cache.hot[il], 0u };
+    b_dn[5] = (qwen4_bind){ g_qwen4_dt_cache.shadow[il], 0u };
+    b_dn[6] = (qwen4_bind){ g_qwen4_dt_cache.lut_h4, 0u };
+
+    return qwen4_dispatch(QWEN4_K_DT_DOWN_GROUPED_V11, &dn_args, sizeof(dn_args), b_dn, 8,
+                          MTLSizeMake(1, (H + 31u) / 32u, v.n_experts), MTLSizeMake(128, 1, 1), 0);
 }
 
 /* Single-token routed down rows with kernel_qwen4_moe_reduce folded in (see

@@ -50,6 +50,7 @@
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_image.h"
+#include "ds4_dual_tier.h"
 #include "ds4_engram.h"
 #include "ds4_tp.h"
 #if !defined(DS4_NO_GPU)
@@ -1219,12 +1220,15 @@ static DS4_MAYBE_UNUSED bool qwen4_attention_needs_index_query(uint32_t pos0, ui
  * changing chunk boundaries also changes floating-point reduction order.
  * An explicit chunk always wins over the environment, even when it reaches
  * or exceeds the context; clamp it rather than falling back to a default. */
+static bool g_ds4_dual_tier_active = false;
+
 static uint32_t qwen4_prefill_chunk_resolve(uint32_t ctx, uint32_t requested) {
     uint32_t chunk = requested;
     if (!chunk) {
         const char *env = getenv("DS4_QWEN4_PREFILL_CHUNK");
-        const unsigned long v = env && env[0] ? strtoul(env, NULL, 10) : 8192ul;
-        chunk = v == 0 || v > 65536ul ? 8192u : (uint32_t)v;
+        const unsigned long def_chunk = g_ds4_dual_tier_active ? 512ul : 8192ul;
+        const unsigned long v = env && env[0] ? strtoul(env, NULL, 10) : def_chunk;
+        chunk = v == 0 || v > 65536ul ? (uint32_t)def_chunk : (uint32_t)v;
     }
     return chunk > ctx ? ctx : chunk;
 }
@@ -2774,6 +2778,7 @@ typedef struct ds4_model {
     uint64_t ngram_q4_biases_off;
     ds4_ngram_q4_slot *ngram_q4_cache;
     pthread_mutex_t *ngram_q4_locks;
+    ds4_dual_tier *dual_tier;
 } ds4_model;
 
 static uint64_t scalar_value_size(uint32_t type) {
@@ -3004,6 +3009,14 @@ static void model_close(ds4_model *m) {
         for (uint32_t i = 0; i < DS4_NGRAM_Q4_CACHE_STRIPES; i++)
             pthread_mutex_destroy(&m->ngram_q4_locks[i]);
         free(m->ngram_q4_locks);
+    }
+    if (m->dual_tier) {
+        if (getenv("DS4_DUAL_TIER_STATS")) ds4_dual_tier_print_stats(m->dual_tier);
+#ifdef DS4_HAS_QWEN4_METAL
+        ds4_gpu_qwen4_dt_release(m->dual_tier);
+#endif
+        ds4_dual_tier_close(m->dual_tier);
+        m->dual_tier = NULL;
     }
     free(m->kv);
     free(m->tensors);
@@ -3343,6 +3356,24 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
             if (t->bytes > m->max_tensor_bytes) m->max_tensor_bytes = t->bytes;
         }
     }
+    /* Optional external Dual-Tier MoE directory (shadows/ + experts_q4.mtplx). */
+    const char *dt_dir = getenv("DS4_DUAL_TIER_DIR");
+    char dt_buf[1024];
+    if (!dt_dir || !dt_dir[0]) {
+        ds4_str kv_dt = {0};
+        if (model_get_string(m, "ds4.qwen4.dual_tier_dir", &kv_dt) &&
+            kv_dt.len > 0 && kv_dt.len < sizeof(dt_buf)) {
+            memcpy(dt_buf, kv_dt.ptr, kv_dt.len);
+            dt_buf[kv_dt.len] = '\0';
+            dt_dir = dt_buf;
+        }
+    }
+    if (dt_dir && dt_dir[0]) {
+        m->dual_tier = ds4_dual_tier_open(dt_dir);
+        if (!m->dual_tier) ds4_die("failed to open Qwen Dual-Tier MoE store");
+        g_ds4_dual_tier_active = true;
+    }
+
     /* When no embedded BF16 table is present, check for an external MLX Q4
      * ngram-table.safetensors sidecar before falling back to tokenizer-only mode. */
     if (!table) {
@@ -5405,6 +5436,7 @@ typedef struct {
     ds4_tensor *nextn_hc_head_norm;
     ds4_tensor *nextn_hc_head_down;
     ds4_tensor *nextn_hc_head_up;
+    bool        dual_tier_layer;
     /* Mistral 5 (Nano / Flash / Mini) */
     ds4_tensor *m5_attn_read;
     ds4_tensor *m5_attn_write;
@@ -6234,7 +6266,8 @@ static bool weights_qwen4_layer_has_required(const ds4_layer_weights *l, uint32_
          !l->ple_norm_query || !l->ple_norm_conv || !l->ple_conv)) {
         return false;
     }
-    if (!l->ffn_gate_inp || !l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps ||
+    if (!l->ffn_gate_inp ||
+        (!l->dual_tier_layer && (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps)) ||
         !l->ffn_gate_inp_shexp || !l->ffn_gate_shexp || !l->ffn_up_shexp || !l->ffn_down_shexp) {
         return false;
     }
@@ -6376,16 +6409,18 @@ static void weights_validate_qwen4_layout(
                                  2, DS4_N_PLE_CONV, hc_dim, 0);
         }
         tensor_expect_layout(l->ffn_gate_inp, DS4_TENSOR_F32, 2, DS4_N_EMBD, DS4_N_EXPERT, 0);
-        tensor_expect_qwen4_expert_layout(l->ffn_gate_exps, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
-        tensor_expect_qwen4_expert_layout(l->ffn_up_exps,   DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
-        /* Q2_K down rows store 640 logical inputs in three 256-value blocks.
-         * Activations remain 640 wide; only the weight row stride is padded. */
-        const uint32_t down_width = l->ffn_down_exps->type == DS4_TENSOR_Q2_K ?
-            (DS4_N_FF_EXP + 255u) / 256u * 256u : DS4_N_FF_EXP;
-        tensor_expect_qwen4_expert_layout(l->ffn_down_exps, down_width, DS4_N_EMBD, DS4_N_EXPERT);
-        if (l->ffn_gate_exps->type != l->ffn_up_exps->type) {
-            fprintf(stderr, "ds4: routed gate/up experts use different quant types in layer %u\n", il);
-            exit(1);
+        if (!l->dual_tier_layer) {
+            tensor_expect_qwen4_expert_layout(l->ffn_gate_exps, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
+            tensor_expect_qwen4_expert_layout(l->ffn_up_exps,   DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT);
+            /* Q2_K down rows store 640 logical inputs in three 256-value blocks.
+             * Activations remain 640 wide; only the weight row stride is padded. */
+            const uint32_t down_width = l->ffn_down_exps->type == DS4_TENSOR_Q2_K ?
+                (DS4_N_FF_EXP + 255u) / 256u * 256u : DS4_N_FF_EXP;
+            tensor_expect_qwen4_expert_layout(l->ffn_down_exps, down_width, DS4_N_EMBD, DS4_N_EXPERT);
+            if (l->ffn_gate_exps->type != l->ffn_up_exps->type) {
+                fprintf(stderr, "ds4: routed gate/up experts use different quant types in layer %u\n", il);
+                exit(1);
+            }
         }
         /* llama.cpp writes the shared-expert gate as a 1-D [n_embd] tensor */
         if (l->ffn_gate_inp_shexp->ndim == 1) {
@@ -9016,9 +9051,16 @@ static void weights_bind_qwen4_layer(ds4_layer_weights *l, const ds4_model *m, u
         l->ple_conv       = required_tensorf(m, "blk.%u.ple_conv1d.weight", il);
     }
     l->ffn_gate_inp       = required_tensorf(m, "blk.%u.ffn_gate_inp.weight", il);
-    l->ffn_gate_exps      = required_tensorf(m, "blk.%u.ffn_gate_exps.weight", il);
-    l->ffn_up_exps        = required_tensorf(m, "blk.%u.ffn_up_exps.weight", il);
-    l->ffn_down_exps      = required_tensorf(m, "blk.%u.ffn_down_exps.weight", il);
+    l->dual_tier_layer    = (m->dual_tier != NULL && il < ds4_dual_tier_n_layers(m->dual_tier));
+    if (l->dual_tier_layer) {
+        l->ffn_gate_exps  = tensor_by_namef(m, "blk.%u.ffn_gate_exps.weight", il);
+        l->ffn_up_exps    = tensor_by_namef(m, "blk.%u.ffn_up_exps.weight", il);
+        l->ffn_down_exps  = tensor_by_namef(m, "blk.%u.ffn_down_exps.weight", il);
+    } else {
+        l->ffn_gate_exps  = required_tensorf(m, "blk.%u.ffn_gate_exps.weight", il);
+        l->ffn_up_exps    = required_tensorf(m, "blk.%u.ffn_up_exps.weight", il);
+        l->ffn_down_exps  = required_tensorf(m, "blk.%u.ffn_down_exps.weight", il);
+    }
     l->ffn_gate_inp_shexp = required_tensorf(m, "blk.%u.ffn_gate_inp_shexp.weight", il);
     l->ffn_gate_shexp     = required_tensorf(m, "blk.%u.ffn_gate_shexp.weight", il);
     l->ffn_up_shexp       = required_tensorf(m, "blk.%u.ffn_up_shexp.weight", il);
@@ -62234,8 +62276,9 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
                 return false;
             }
         }
-        if (!qwen4_graph_expert_ok(l->ffn_gate_exps) || !qwen4_graph_expert_ok(l->ffn_up_exps) ||
-            !qwen4_graph_expert_ok(l->ffn_down_exps)) {
+        if (!l->dual_tier_layer &&
+            (!qwen4_graph_expert_ok(l->ffn_gate_exps) || !qwen4_graph_expert_ok(l->ffn_up_exps) ||
+             !qwen4_graph_expert_ok(l->ffn_down_exps))) {
             fprintf(stderr, "ds4: Qwen3.8 GPU graph: unsupported routed expert type in layer %u "
                     "(q8_0, mxfp4, q4_K, q2_K, iq2_xxs, f16, f32)\n", il);
             return false;
@@ -63099,6 +63142,39 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         bound = true;
         T = 1u;
     }
+#ifdef DS4_HAS_QWEN4_METAL
+    if (m->dual_tier && il < ds4_dual_tier_n_layers(m->dual_tier)) {
+        if (ok) {
+            if (T == 1u && l->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 &&
+                l->ffn_up_shexp->type == DS4_TENSOR_Q8_0) {
+                ok = ds4_gpu_matmul_q8_0_pair_tensor(g->sh_gate, g->sh_up, m->map, m->size,
+                                                     l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
+                                                     DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_FF_EXP, g->mixed, T) != 0;
+            } else {
+                ok = qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
+                     qwen4_gemv(g->sh_up,   m, l->ffn_up_shexp,   g->mixed, T);
+            }
+            if (ok) ok = ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * DS4_N_FF_EXP, 0.0f, 1.0f) &&
+                         qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
+            /* Grouped Dual-Tier kernel only pays off for large prefill chunks (T >= 128)
+             * where most of the 512 experts are active; smaller T keeps the lean fused path. */
+            if (ok && T >= 128u && getenv("DS4_DT_NO_GROUP") == NULL) {
+                ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected,
+                                                          T, DS4_N_EXPERT_USED, DS4_N_EXPERT, g->cap_tokens) != 0 &&
+                     ds4_gpu_qwen4_dt_moe_grouped_tensor(g->mid, g->part, g->mixed, g->moe_lists, g->moe_counts,
+                                                         g->cap_tokens, m->dual_tier, il, T, DS4_N_EXPERT_USED) != 0 &&
+                     ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit, g->sh_out,
+                                                     g->R, g->inj, T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED,
+                                                     DS4_N_EMBD, DS4_N_HC) != 0;
+            } else if (ok) {
+                ok = ds4_gpu_qwen4_dt_moe_tensor(g->blk, g->mid, g->mixed, g->selected, g->weights,
+                                                 g->sh_gate_logit, g->sh_out, g->R, g->inj,
+                                                 m->dual_tier, il, T, DS4_N_EXPERT_USED, DS4_N_HC) != 0;
+            }
+        }
+        goto done;
+    }
+#endif
     /* Prefill-sized batches route each expert's tokens through tiled GEMMs
      * (weights read once per 32 tokens) and run the shared expert as dense
      * GEMMs; decode keeps the per-(token, slot) row kernels with the shared
@@ -63658,6 +63734,7 @@ qwen_layer_done:
     }
     const double t2 = timing ? now_sec() : 0.0;
     if (!ds4_gpu_end_commands()) ok = false;
+    if (ok && m->dual_tier) ds4_dual_tier_post_step(m->dual_tier, T);
     const double t3 = timing ? now_sec() : 0.0;
     if (ok && argmax_out && all_rows && g->mtp_argmax && T <= 16u) {
         ok = ds4_gpu_tensor_read(g->mtp_argmax, 0, argmax_out, (uint64_t)T * sizeof(int32_t)) != 0;
@@ -81050,6 +81127,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 return 1;
             }
         }
+#ifdef DS4_HAS_QWEN4_METAL
+        if (e->backend == DS4_BACKEND_METAL && e->model.dual_tier &&
+            !ds4_gpu_qwen4_dt_init(e->model.dual_tier)) {
+            fprintf(stderr, "ds4: Metal Dual-Tier residency init failed\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+#endif
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
     }
@@ -83749,16 +83835,18 @@ static void qwen4_session_draft(ds4_session *s, uint32_t row, int parent, uint32
  * Chat delimiters carry no language information. The target still verifies
  * every proposal with all rows, including for exact sampling. */
 static uint32_t qwen4_draft_prefix(const ds4_session *s, int first_token) {
-    const uint32_t prefix = 98304u;
-    if (DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B || s->engine->quality ||
+    const uint32_t prefix = DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_EXP ? 65536u : 98304u;
+    if ((DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B && DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_EXP) ||
+        s->engine->quality ||
         qwen4_spec_force_accept() || getenv("DS4_QWEN4_MTP_DRAFT_VOCAB")) return 0;
     const ds4_vocab *v = &s->engine->vocab;
+    const unsigned max_misses = DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_EXP ? 3u : 2u;
     unsigned misses = 0;
     for (int i = 0; i < 32 && i <= s->checkpoint.len; ++i) {
         const int id = i ? s->checkpoint.v[s->checkpoint.len - i] : first_token;
         if ((uint32_t)id < prefix || id == v->im_start_id || id == v->im_end_id ||
             id == v->think_start_id || id == v->think_end_id) continue;
-        if (++misses == 2) return 0;
+        if (++misses >= max_misses) return 0;
     }
     return prefix;
 }

@@ -32,13 +32,14 @@ ALIGN = 32
 
 T_F32 = 0
 T_F16 = 1
+T_Q4_0 = 2
 T_Q8_0 = 8
 T_Q4_K = 12
 T_BF16 = 30
 T_MXFP4 = 39
 
-BLOCK_ELEMS = {T_Q8_0: 32, T_Q4_K: 256, T_MXFP4: 32}
-TYPE_BYTES = {T_F32: 4, T_F16: 2, T_BF16: 2, T_Q8_0: 34, T_Q4_K: 144, T_MXFP4: 17}
+BLOCK_ELEMS = {T_Q4_0: 32, T_Q8_0: 32, T_Q4_K: 256, T_MXFP4: 32}
+TYPE_BYTES = {T_F32: 4, T_F16: 2, T_BF16: 2, T_Q4_0: 18, T_Q8_0: 34, T_Q4_K: 144, T_MXFP4: 17}
 
 _LM4_MAG_EXACT = (
     0.12841796875,
@@ -134,8 +135,9 @@ def _lut4_dequant_f32(lut4_weight: mx.array, scales: mx.array, signs: mx.array |
 class SafetensorsStore:
     """Lazy shard cache over a directory with model.safetensors.index.json + mtp.safetensors."""
 
-    def __init__(self, model_dir: Path):
+    def __init__(self, model_dir: Path, keep_all_shards: bool = False):
         self.dir = model_dir
+        self.keep_all_shards = keep_all_shards
         idx = json.loads((model_dir / "model.safetensors.index.json").read_text())
         self.weight_map: dict[str, str] = dict(idx["weight_map"])
         mtp_path = model_dir / "mtp.safetensors"
@@ -148,12 +150,17 @@ class SafetensorsStore:
                     self.weight_map[k] = "mtp.safetensors"
         self._cache_fn: str | None = None
         self._cache_data: dict[str, mx.array] | None = None
+        self._multi_cache: dict[str, dict[str, mx.array]] = {}
 
     def has(self, key: str) -> bool:
         return key in self.weight_map
 
     def get(self, key: str) -> mx.array:
         fn = self.weight_map[key]
+        if self.keep_all_shards:
+            if fn not in self._multi_cache:
+                self._multi_cache[fn] = mx.load(str(self.dir / fn))
+            return self._multi_cache[fn][key]
         if self._cache_fn != fn:
             self._cache_data = None
             mx.clear_cache()
@@ -265,6 +272,17 @@ class Quantizer:
         if dst_type == T_BF16:
             u = a.view("<u4")
             return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype("<u2").tobytes()
+        if dst_type == T_Q4_0:
+            blocks = a.reshape(-1, 32)
+            idx = np.argmax(np.abs(blocks), axis=1)
+            maxv = blocks[np.arange(blocks.shape[0]), idx]
+            d = (maxv / -8.0).astype(np.float32)
+            inv_d = np.where(d != 0.0, 1.0 / d, 0.0)
+            q = np.clip(np.trunc(blocks * inv_d[:, None] + 8.5), 0, 15).astype(np.uint8)
+            out = np.empty((blocks.shape[0], 18), dtype=np.uint8)
+            out[:, :2] = d.astype("<f2").view(np.uint8).reshape(-1, 2)
+            out[:, 2:] = q[:, :16] | (q[:, 16:] << 4)
+            return out.tobytes()
         ncols = a.shape[-1]
         nrows = a.size // ncols
         nbytes = tnbytes(dst_type, a.size)
@@ -327,41 +345,51 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
 
     cfg = json.loads((model_dir / "config.json").read_text())
     tc = cfg.get("text_config", cfg)
-    assert tc["hidden_size"] == 2048 and tc["num_hidden_layers"] == 40 and tc["num_experts"] == 256, \
-        "Expected Qwen4-35B-A3B checkpoint"
+    h_sz = int(tc["hidden_size"])
+    is_flash_next = (h_sz == 2560 and int(tc["num_hidden_layers"]) == 48 and int(tc["num_experts"]) == 512)
+    is_35b = (h_sz == 2048 and int(tc["num_hidden_layers"]) == 40 and int(tc["num_experts"]) == 256)
+    if not (is_35b or is_flash_next):
+        sys.exit(f"Unsupported Qwen4 config: hidden_size={h_sz} layers={tc['num_hidden_layers']} experts={tc['num_experts']}")
 
-    E = 2048
+    dual_tier = bool(is_flash_next and (model_dir / "experts_q4.mtplx").is_file() and (model_dir / "shadows").is_dir())
+    if is_flash_next and not dual_tier:
+        sys.exit(f"Expected Dual-Tier Flash-Next directory with experts_q4.mtplx + shadows/: {model_dir}")
+
+    E = h_sz
     HC = 4
-    HC_DIM = E * HC        # 8192
-    HC_LR = 256
-    N_TRUNK = 40
-    N_VOCAB = 248320
-    N_EXP = 256
-    FF_EXP = 512
-    N_HEAD = 16
-    N_KV = 2
-    HD = 256
-    Q_DIM = N_HEAD * HD    # 4096
-    KV_DIM = N_KV * HD     # 512
-    HK = 16
-    HV = 32
-    VPK = HV // HK         # 2
-    LD = 128
-    K_DIM = HK * LD        # 2048
-    V_DIM = HV * LD        # 4096
-    CONV_DIM = 2 * K_DIM + V_DIM  # 8192
-    IDX_H = 4
-    IDX_D = 128
+    HC_DIM = E * HC
+    HC_LR = 320 if is_flash_next else 256
+    N_TRUNK = int(tc["num_hidden_layers"])
+    N_VOCAB = int(tc["vocab_size"])
+    N_EXP = int(tc["num_experts"])
+    N_EXP_USED = int(tc.get("num_experts_per_tok", 10 if is_flash_next else 8))
+    FF_EXP = int(tc["moe_intermediate_size"])
+    N_HEAD = int(tc["num_attention_heads"])
+    N_KV = int(tc["num_key_value_heads"])
+    HD = int(tc["head_dim"])
+    Q_DIM = N_HEAD * HD
+    KV_DIM = N_KV * HD
+    HK = int(tc["linear_num_key_heads"])
+    HV = int(tc["linear_num_value_heads"])
+    VPK = HV // HK
+    LD = int(tc["linear_key_head_dim"])
+    K_DIM = HK * LD
+    V_DIM = HV * LD
+    CONV_DIM = 2 * K_DIM + V_DIM
+    IDX_H = int(tc.get("indexer_n_heads", 4))
+    IDX_D = int(tc.get("indexer_head_dim", 128))
+    PLE_DIM = 160 if is_flash_next else 128
 
     TILED_ORDER = [(j % HK) * VPK + (j // HK) for j in range(HV)]
 
-    store = SafetensorsStore(model_dir)
+    store = SafetensorsStore(model_dir, keep_all_shards=dual_tier)
     q = Quantizer(Path(args.quants_lib), args.threads)
 
     has_mtp = store.has("mtp.fc_embedding.weight") and not args.no_mtp
     n_out_layers = N_TRUNK + (1 if has_mtp else 0)
-    down_t = T_MXFP4 if args.down == "mxfp4" else T_Q4_K
-    dense_t = T_Q8_0
+    down_t = T_MXFP4 if (args.down == "mxfp4" or (FF_EXP % 256 != 0)) else T_Q4_K
+    dense_t = T_Q4_0 if args.dense == "q4_0" else T_Q8_0
+    head_t = T_Q4_0 if (args.dense == "q4_0" and args.head_q4) else T_Q8_0
     hc_t = T_F16
 
     ngram_path = model_dir / "ngram-table.safetensors"
@@ -374,17 +402,27 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
     ple_vsz = np.array(store.get("language_model.model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes"), dtype=np.int64).tolist()
 
     rope_theta = float(tc.get("rope_theta", tc.get("rope_parameters", {}).get("rope_theta", 10000000.0)))
-    max_pos = int(tc.get("max_position_embeddings", 1048576))
+    max_pos = int(tc.get("max_position_embeddings", 262144 if is_flash_next else 1048576))
     rms_eps = float(tc.get("rms_norm_eps", 1e-6))
+
+    model_title = (
+        "Qwen3.8-Flash-Next-125B Dual-Tier (local MTPLX reuse)"
+        if dual_tier
+        else "Qwen4-35B-A3B Q4K-Q8 (local MTPLX reuse)"
+    )
 
     kv: list[tuple[str, int, object]] = [
         ("general.architecture", 8, "qwen4exp"),
         ("general.type", 8, "model"),
-        ("general.name", 8, f"Qwen4-35B-A3B Q4K-Q8 (local MTPLX reuse)"),
+        ("general.name", 8, model_title),
         ("general.alignment", 4, ALIGN),
         ("general.file_type", 4, 15),
         ("general.quantization_version", 4, 2),
         ("ds4.qwen4.ngram_safetensors", 8, str(ngram_path)),
+    ]
+    if dual_tier:
+        kv.append(("ds4.qwen4.dual_tier_dir", 8, str(model_dir)))
+    kv.extend([
         ("qwen4exp.block_count", 4, n_out_layers),
         ("qwen4exp.context_length", 4, max_pos),
         ("qwen4exp.embedding_length", 4, E),
@@ -398,7 +436,7 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
         ("qwen4exp.attention.indexer.key_length", 4, IDX_D),
         ("qwen4exp.attention.indexer.top_k", 4, 2048),
         ("qwen4exp.expert_count", 4, N_EXP),
-        ("qwen4exp.expert_used_count", 4, 8),
+        ("qwen4exp.expert_used_count", 4, N_EXP_USED),
         ("qwen4exp.expert_feed_forward_length", 4, FF_EXP),
         ("qwen4exp.expert_shared_feed_forward_length", 4, FF_EXP),
         ("qwen4exp.ssm.conv_kernel", 4, 4),
@@ -411,7 +449,7 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
         ("qwen4exp.hyper_connection.low_rank", 4, HC_LR),
         ("qwen4exp.rope.dimension_count", 4, 64),
         ("qwen4exp.rope.freq_base", 6, rope_theta),
-    ]
+    ])
     if has_mtp:
         kv.append(("qwen4exp.nextn_predict_layers", 4, 1))
 
@@ -423,7 +461,7 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
         ("qwen4exp.ple.heads_per_ngram", 4, 8),
         ("qwen4exp.ple.conv_kernel", 4, 4),
         ("qwen4exp.ple.eos_token_id", 4, 248044),
-        ("qwen4exp.embedding_length_per_layer_input", 4, 128),
+        ("qwen4exp.embedding_length_per_layer_input", 4, PLE_DIM),
         ("qwen4exp.ple.layer_multipliers", 9, Arr(10, ple_mult)),
         ("qwen4exp.ple.head_offsets", 9, Arr(10, ple_offs)),
         ("qwen4exp.ple.head_vocab_sizes", 9, Arr(10, ple_vsz)),
@@ -515,8 +553,8 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
         return _run
 
     # Global tensors
-    add("token_embd.weight", dense_t, [E, N_VOCAB], plain("language_model.model.embed_tokens", dense_t, E))
-    add("output.weight", dense_t, [E, N_VOCAB], plain("language_model.lm_head", dense_t, E))
+    add("token_embd.weight", head_t, [E, N_VOCAB], plain("language_model.model.embed_tokens", head_t, E))
+    add("output.weight", head_t, [E, N_VOCAB], plain("language_model.lm_head", head_t, E))
     add("output_hc_norm.weight", T_F32, [HC_DIM], plain("language_model.model.hyper_connection_mixer.hc_norm", T_F32))
     add("output_hc_down.weight", hc_t, [HC_DIM, HC_LR], plain("language_model.model.hyper_connection_mixer.input_mix_weight_down", hc_t))
     add("output_hc_up.weight", hc_t, [HC_LR, HC_DIM], plain("language_model.model.hyper_connection_mixer.input_mix_weight_up", hc_t))
@@ -565,9 +603,10 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
             add(B + "ple_conv1d.weight", T_F32, [4, HC_DIM], ple_conv(P + "ple.conv_weight"))
 
         add(B + "ffn_gate_inp.weight", T_F32, [E, N_EXP], plain(P + "mlp.gate", T_F32, E))
-        add(B + "ffn_gate_exps.weight", T_Q4_K, [E, FF_EXP, N_EXP], plain(P + "mlp.switch_mlp.gate_proj", T_Q4_K, E))
-        add(B + "ffn_up_exps.weight", T_Q4_K, [E, FF_EXP, N_EXP], plain(P + "mlp.switch_mlp.up_proj", T_Q4_K, E))
-        add(B + "ffn_down_exps.weight", down_t, [FF_EXP, E, N_EXP], plain(P + "mlp.switch_mlp.down_proj", down_t, FF_EXP))
+        if not dual_tier:
+            add(B + "ffn_gate_exps.weight", T_Q4_K, [E, FF_EXP, N_EXP], plain(P + "mlp.switch_mlp.gate_proj", T_Q4_K, E))
+            add(B + "ffn_up_exps.weight", T_Q4_K, [E, FF_EXP, N_EXP], plain(P + "mlp.switch_mlp.up_proj", T_Q4_K, E))
+            add(B + "ffn_down_exps.weight", down_t, [FF_EXP, E, N_EXP], plain(P + "mlp.switch_mlp.down_proj", down_t, FF_EXP))
         add(B + "ffn_gate_shexp.weight", dense_t, [E, FF_EXP], plain(P + "mlp.shared_expert.gate_proj", dense_t, E))
         add(B + "ffn_up_shexp.weight", dense_t, [E, FF_EXP], plain(P + "mlp.shared_expert.up_proj", dense_t, E))
         add(B + "ffn_down_shexp.weight", dense_t, [FF_EXP, E], plain(P + "mlp.shared_expert.down_proj", dense_t, FF_EXP))
@@ -635,7 +674,7 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
     header.extend(b"\0" * (data_start - len(header)))
 
     total_est = data_start + off
-    print(f"Converting Qwen4-35B-A3B: {len(infos)} tensors, estimated GGUF size {total_est / (1024**3):.2f} GiB", flush=True)
+    print(f"Converting {model_title}: {len(infos)} tensors, estimated GGUF size {total_est / (1024**3):.2f} GiB", flush=True)
 
     tmp_path = out_path.with_name(out_path.name + ".incomplete")
     t0 = time.time()
@@ -651,9 +690,9 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
                 raise RuntimeError(f"{name}: payload {len(payload)} != expected {nbytes}")
             f.write(payload)
             written += nbytes
-            if name.endswith("ffn_down_exps.weight") or i < 5 or i == len(infos) - 1:
+            if name.endswith("ffn_down_exps.weight") or name.endswith("ffn_gate_inp_shexp.weight") and (i % 100 < 20) or i < 5 or i == len(infos) - 1:
                 dt = time.time() - t0
-                print(f"  [{i+1:3d}/{len(infos)}] {name:36s} {written/(1024**3):6.2f} GiB ({dt:5.1f}s)", flush=True)
+                print(f"  [{i+1:4d}/{len(infos)}] {name:36s} {written/(1024**3):6.2f} GiB ({dt:5.1f}s)", flush=True)
 
     os.replace(tmp_path, out_path)
     print(f"Wrote {out_path} ({out_path.stat().st_size / (1024**3):.2f} GiB) in {time.time() - t0:.1f}s", flush=True)
@@ -664,6 +703,8 @@ def main() -> None:
     ap.add_argument("--src", required=True, help="Local MTPLX Qwen4-35B-A3B model directory")
     ap.add_argument("--out", required=True, help="Output DS4 GGUF path")
     ap.add_argument("--down", choices=["q4_k", "mxfp4"], default="q4_k")
+    ap.add_argument("--dense", choices=["q8_0", "q4_0"], default="q8_0")
+    ap.add_argument("--head-q4", action="store_true", help="Also pack token_embd + lm_head as Q4_0 when --dense q4_0")
     ap.add_argument("--no-mtp", action="store_true")
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--threads", type=int, default=12)
