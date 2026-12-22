@@ -515,6 +515,66 @@ kernel void kernel_qwen4_hc_gate_mix_pair_f16_pf(
     }
 }
 
+/* Three- or four-token verify: reuse each F16 up-projection weight once
+ * across all rows (T = 3 or 4), activating low-rank inputs once per TG. */
+kernel void kernel_qwen4_hc_gate_mix_quad_f16(
+        constant ds4_metal_args_qwen4_hc_gate_mix & args,
+        device const float *xn,
+        device const float *lo,
+        device const char *w_up,
+        device float *mixed,
+        threadgroup float4 *activated [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint E = args.n_embd, hc = args.n_hc, rank = args.n_rank, T = args.n_tokens;
+    const uint d = tgpig.x * (ntg.x / 32) + sgitg;
+    const float inv_hc = 1.0f / (float)hc;
+    for (uint r = tid; r < rank; r += ntg.x) {
+        const float a0 = qwen4_silu(lo[r] * inv_hc);
+        const float a1 = qwen4_silu(lo[rank + r] * inv_hc);
+        const float a2 = qwen4_silu(lo[2u * rank + r] * inv_hc);
+        const float a3 = T > 3u ? qwen4_silu(lo[3u * rank + r] * inv_hc) : 0.0f;
+        activated[r] = float4(a0, a1, a2, a3);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d >= E) return;
+    const uint s = tiisg / 8, lane = tiisg % 8;
+    device const half *wr = (device const half *)w_up + (uint64_t)(s * E + d) * rank;
+    float4 acc = 0.0f;
+    uint r = lane;
+    for (; r + 56u < rank; r += 64u) {
+        float wv[8];
+        float4 av[8];
+        for (uint i = 0; i < 8; i++) { wv[i] = (float)wr[r + 8u * i]; av[i] = activated[r + 8u * i]; }
+        for (uint i = 0; i < 8; i++) {
+            acc = fma(float4(wv[i]), av[i], acc);
+        }
+    }
+    for (; r < rank; r += 8u) {
+        acc = fma(float4((float)wr[r]), activated[r], acc);
+    }
+    acc += simd_shuffle_xor(acc, 1);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 4);
+    const uint stride = E * hc;
+    float4 v = float4(
+        qwen4_sigmoid(acc.x) * xn[s * E + d],
+        qwen4_sigmoid(acc.y) * xn[stride + s * E + d],
+        qwen4_sigmoid(acc.z) * xn[2u * stride + s * E + d],
+        T > 3u ? qwen4_sigmoid(acc.w) * xn[3u * stride + s * E + d] : 0.0f);
+    v += simd_shuffle_xor(v, 8);
+    v += simd_shuffle_xor(v, 16);
+    if (tiisg == 0) {
+        mixed[d] = v.x * inv_hc;
+        mixed[E + d] = v.y * inv_hc;
+        mixed[2u * E + d] = v.z * inv_hc;
+        if (T > 3u) mixed[3u * E + d] = v.w * inv_hc;
+    }
+}
+
 #define QWEN4_HC_MIX_PAIR_INSTANCE(SUFFIX, W) \
 template [[host_name("kernel_qwen4_hc_gate_mix_pair_" #SUFFIX)]] \
 kernel void kernel_qwen4_hc_gate_mix_pair<W>(constant ds4_metal_args_qwen4_hc_gate_mix &, device const float *, \

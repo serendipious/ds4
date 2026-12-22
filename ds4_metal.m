@@ -5544,7 +5544,8 @@ static ds4_gpu_mv_dispatch ds4_gpu_make_q8_0_mv_dispatch(void) {
 static bool ds4_gpu_plain_mv_single_row(uint64_t out_dim) {
     const uint64_t override = ds4_gpu_env_u64("DS4_METAL_PLAIN_MV_NR0", 0u, 0u, 2u);
     if (override) return override == 1u;
-    return out_dim <= 1024u && ds4_gpu_device_is_m5_apple_silicon();
+    return out_dim <= 1024u &&
+        (ds4_gpu_device_name_contains("M4") || ds4_gpu_device_is_m5_apple_silicon());
 }
 
 static ds4_gpu_mv_dispatch ds4_gpu_make_plain_mv_dispatch(
@@ -20587,7 +20588,9 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
              * retain their existing dispatch. */
             const bool wide_qwen =
                 (in_dim == 2560u && (out_dim == 6144u || out_dim == 10240u || out_dim == 12288u)) ||
-                (in_dim == 6144u && out_dim == 2560u);
+                (in_dim == 6144u && out_dim == 2560u) ||
+                (in_dim == 2048u && (out_dim == 4096u || out_dim == 8192u)) ||
+                (in_dim == 4096u && out_dim == 2048u);
             if (qwen_rows4 && !round_bf16 && wide_qwen && mv_dispatch.nsg == 4 &&
                 !ds4_gpu_tp_world_is_two() && ds4_gpu_qwen4_legacy_tuning()) {
                 mv_dispatch.function_name = "kernel_mul_mv_q8_0_f32_nr4";
@@ -51570,6 +51573,7 @@ enum {
     QWEN4_K_HC_GATE_MIX_BF16,
     QWEN4_K_HC_GATE_MIX_PAIR_F16,
     QWEN4_K_HC_GATE_MIX_PAIR_F16_PF,
+    QWEN4_K_HC_GATE_MIX_QUAD_F16,
     QWEN4_K_HC_GATE_MIX_PAIR_F32,
     QWEN4_K_HC_GATE_MIX_PAIR_Q8,
     QWEN4_K_HC_GATE_MIX_PAIR_BF16,
@@ -51700,6 +51704,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_hc_gate_mix_bf16",
     "kernel_qwen4_hc_gate_mix_pair_f16",
     "kernel_qwen4_hc_gate_mix_pair_f16_pf",
+    "kernel_qwen4_hc_gate_mix_quad_f16",
     "kernel_qwen4_hc_gate_mix_pair_f32",
     "kernel_qwen4_hc_gate_mix_pair_q8",
     "kernel_qwen4_hc_gate_mix_pair_bf16",
@@ -51829,7 +51834,8 @@ _Static_assert(offsetof(qwen4_moe_mm_args, active_expert) == 60u, "Qwen MM activ
  * stay cache-resident across its tiles. */
 static uint32_t qwen4_moe_mm_expert_major(void) {
     const int override = ds4_gpu_env_bool("DS4_QWEN4_MOE_MM_ORDER");
-    return override >= 0 ? (uint32_t)override : ds4_gpu_device_is_m5_or_m6_apple_silicon() ? 1u : 0u;
+    return override >= 0 ? (uint32_t)override :
+        (ds4_gpu_device_name_contains("M4") || ds4_gpu_device_is_m5_or_m6_apple_silicon()) ? 1u : 0u;
 }
 
 static MTLSize qwen4_moe_mm_grid(uint32_t row_blocks, uint32_t n_expert, uint32_t tiles, uint32_t expert_major) {
@@ -51982,6 +51988,7 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
             const int override = ds4_gpu_env_bool("DS4_QWEN4_MOE_MM_SPECIALIZE");
             const bool specialize = override >= 0 ? override != 0 :
                 ds4_gpu_device_name_contains("M3 Ultra") ||
+                ds4_gpu_device_name_contains("M4") ||
                 ds4_gpu_device_is_m5_or_m6_apple_silicon() ||
                 (kernel >= QWEN4_K_MOE_MM_MID_K32_NT4 && kernel <= QWEN4_K_MOE_MM_DOWN_F16_K32_NT4) ||
                 qwen4_moe_mm_legacy_ssd(mm->n_tokens, mm->weight_type);
@@ -52206,17 +52213,21 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
         return 0;
     }
     const bool pair = n_tokens == 2u && getenv("DS4_QWEN4_NO_HC_PAIR") == NULL;
+    const bool quad = weight_type == 1u && (n_tokens == 3u || n_tokens == 4u) &&
+        getenv("DS4_QWEN4_NO_HC_PAIR") == NULL;
     /* Register-prefetched F16 rows (same lane order and rounding, pinned
-     * against the plain kernel by tests/test_qwen4_kernels.c); M5/M6 default. */
+     * against the plain kernel by tests/test_qwen4_kernels.c); M4/M5/M6 default. */
     const int prefetch_override = ds4_gpu_env_bool("DS4_QWEN4_HC_MIX_PREFETCH");
     /* Legacy devices share each low-rank activation and sigmoid across the four
      * output rows in a threadgroup. The existing override retains both
      * original kernels for numerical and timing comparisons. */
-    const bool reuse = !pair && weight_type == 1u && n_rank == 320u &&
+    const bool reuse = !pair && !quad && weight_type == 1u && (n_rank == 320u || n_rank == 256u) &&
         prefetch_override < 0 && ds4_gpu_qwen4_legacy_tuning();
     const bool prefetch = weight_type == 1u &&
-        (prefetch_override >= 0 ? prefetch_override > 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon());
-    const int kernel = pair ? (prefetch ? QWEN4_K_HC_GATE_MIX_PAIR_F16_PF
+        (prefetch_override >= 0 ? prefetch_override > 0 :
+         (ds4_gpu_device_name_contains("M4") || ds4_gpu_device_is_m5_or_m6_apple_silicon()));
+    const int kernel = quad ? QWEN4_K_HC_GATE_MIX_QUAD_F16
+                            : pair ? (prefetch ? QWEN4_K_HC_GATE_MIX_PAIR_F16_PF
                                         : qwen4_hc_kernel(weight_type, QWEN4_K_HC_GATE_MIX_PAIR_F16,
                                               QWEN4_K_HC_GATE_MIX_PAIR_F32, QWEN4_K_HC_GATE_MIX_PAIR_Q8, QWEN4_K_HC_GATE_MIX_PAIR_BF16))
                             : reuse ? QWEN4_K_HC_GATE_MIX_F16_REUSE
@@ -52226,14 +52237,16 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
     /* More independent output rows share the activated inputs in MTP and
      * the legacy single-token mixer. Each SIMD still owns exactly one row
      * with the original lane mapping and reduction order. */
-    const uint32_t default_nsg = n_embd == 2560u && n_rank == 320u &&
-        ds4_gpu_device_name_contains("M3 Ultra") ? 16u : 4u;
-    const uint32_t nsg = pair ?
+    const uint32_t default_nsg = (n_embd == 2560u || n_embd == 2048u) &&
+        (ds4_gpu_device_name_contains("M3 Ultra") || ds4_gpu_device_name_contains("M4")) ? 8u : 4u;
+    const uint32_t nsg = (pair || quad) ?
         (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_HC_PAIR_NSG", default_nsg, 1u, 16u)
-        : reuse && n_tokens == 1u && n_embd == 2560u ? 16u : 4u;
+        : reuse && n_tokens == 1u ? 16u : 4u;
+    const NSUInteger tg_mem = quad ? (NSUInteger)n_rank * 4u * sizeof(float)
+                                   : (pair || reuse) ? (NSUInteger)n_rank * 2u * sizeof(float) : 0u;
     return qwen4_dispatch(kernel, &args, sizeof(args), b, 4,
-                          MTLSizeMake((n_embd + nsg - 1u) / nsg, pair ? 1u : n_tokens, 1), MTLSizeMake(nsg * 32u, 1, 1),
-                          (pair || reuse) ? (NSUInteger)n_rank * 2u * sizeof(float) : 0u);
+                          MTLSizeMake((n_embd + nsg - 1u) / nsg, (pair || quad) ? 1u : n_tokens, 1),
+                          MTLSizeMake(nsg * 32u, 1, 1), tg_mem);
 }
 
 int ds4_gpu_qwen4_hc_combine_tensor(
