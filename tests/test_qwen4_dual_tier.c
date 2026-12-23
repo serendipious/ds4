@@ -308,6 +308,93 @@ int main(void) {
         fprintf(stderr, "test_qwen4_dual_tier: FAILED\n");
         return 1;
     }
+
+    /* Test 3: Q4_K multi-row MV (T=1,2,3,4) and batch MM (T=8,16) vs FP32 CPU reference */
+    {
+        const uint32_t IN_D = 512u, OUT_D = 256u, NB = IN_D / 256u;
+        const uint32_t ROW_B = NB * 144u;
+        const uint64_t W_BYTES = (uint64_t)OUT_D * ROW_B;
+        uint8_t *w_raw = NULL;
+        if (posix_memalign((void **)&w_raw, 16384u, (size_t)((W_BYTES + 16383u) & ~16383ull)) != 0) {
+            fprintf(stderr, "test_qwen4_dual_tier: OOM q4k test\n");
+            return 1;
+        }
+        uint32_t rng = 0x12345678u;
+        for (uint32_t r = 0; r < OUT_D; r++) {
+            for (uint32_t ib = 0; ib < NB; ib++) {
+                uint8_t *blk = w_raw + (uint64_t)r * ROW_B + (uint64_t)ib * 144u;
+                /* d = 0.0625 (0x2C00), dmin = 0.03125 (0x2800) */
+                blk[0] = 0x00; blk[1] = 0x2C;
+                blk[2] = 0x00; blk[3] = 0x28;
+                for (uint32_t j = 4; j < 144u; j++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    blk[j] = (uint8_t)(rng >> 24);
+                }
+            }
+        }
+        const uint32_t MAX_T = 16u;
+        float *xq = calloc((size_t)MAX_T * IN_D, sizeof(float));
+        float *ref_q = calloc((size_t)MAX_T * OUT_D, sizeof(float));
+        float *gpu_q = calloc((size_t)MAX_T * OUT_D, sizeof(float));
+        for (uint32_t i = 0; i < MAX_T * IN_D; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            xq[i] = ((float)((int)(rng >> 16) - 32768)) / 32768.0f;
+        }
+        for (uint32_t t = 0; t < MAX_T; t++) {
+            for (uint32_t r = 0; r < OUT_D; r++) {
+                double acc = 0.0;
+                for (uint32_t ib = 0; ib < NB; ib++) {
+                    const uint8_t *blk = w_raw + (uint64_t)r * ROW_B + (uint64_t)ib * 144u;
+                    const float d = 0.0625f, dmin = 0.03125f;
+                    const uint8_t *sc = blk + 4;
+                    for (uint32_t sb = 0; sb < 8u; sb++) {
+                        uint32_t sv, mv;
+                        if (sb < 4u) { sv = sc[sb] & 63u; mv = sc[sb + 4u] & 63u; }
+                        else { sv = (sc[sb + 4u] & 0xFu) | ((sc[sb - 4u] & 0xC0u) >> 2);
+                               mv = (sc[sb + 4u] >> 4) | ((sc[sb] & 0xC0u) >> 2); }
+                        const float ds = d * (float)sv, dm = dmin * (float)mv;
+                        const uint8_t *qs = blk + 16 + (sb >> 1) * 32u;
+                        const uint32_t shift = (sb & 1u) * 4u;
+                        for (uint32_t i = 0; i < 32u; i++) {
+                            const float wv = ds * (float)((qs[i] >> shift) & 0xFu) - dm;
+                            acc += (double)wv * (double)xq[t * IN_D + ib * 256u + sb * 32u + i];
+                        }
+                    }
+                }
+                ref_q[t * OUT_D + r] = (float)acc;
+            }
+        }
+        ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc((uint64_t)MAX_T * IN_D * sizeof(float));
+        ds4_gpu_tensor *go = ds4_gpu_tensor_alloc((uint64_t)MAX_T * OUT_D * sizeof(float));
+        ds4_gpu_tensor_write(gx, 0, xq, (uint64_t)MAX_T * IN_D * sizeof(float));
+        const uint64_t w_off = 0u, w_sz = W_BYTES;
+        if (!ds4_gpu_set_model_map_spans(w_raw, W_BYTES, &w_off, &w_sz, 1u, W_BYTES)) {
+            fprintf(stderr, "test_qwen4_dual_tier: set_model_map_spans failed\n");
+            return 1;
+        }
+        const uint32_t ts[] = { 1u, 2u, 3u, 4u, 8u, 16u };
+        float max_q4k_err = 0.0f;
+        for (size_t ti = 0; ti < sizeof(ts) / sizeof(ts[0]); ti++) {
+            const uint32_t nt = ts[ti];
+            int okq = ds4_gpu_begin_commands();
+            if (okq) {
+                if (nt >= 8u) okq = ds4_gpu_qwen4_batch_mm_q4k_tensor(go, gx, w_raw, W_BYTES, 0u, nt, IN_D, OUT_D);
+                else okq = ds4_gpu_qwen4_matmul_q4_k_tensor(go, w_raw, W_BYTES, 0u, IN_D, OUT_D, gx, nt);
+            }
+            if (okq) okq = ds4_gpu_end_commands();
+            if (!okq) { fprintf(stderr, "test_qwen4_dual_tier: Q4_K T=%u dispatch failed\n", nt); return 1; }
+            ds4_gpu_tensor_read(go, 0, gpu_q, (uint64_t)nt * OUT_D * sizeof(float));
+            for (uint32_t i = 0; i < nt * OUT_D; i++) {
+                float e = fabsf(gpu_q[i] - ref_q[i]);
+                if (e > max_q4k_err) max_q4k_err = e;
+            }
+        }
+        printf("test_qwen4_dual_tier: Q4_K dense MV(1..4)+BMM(8,16) max_err=%.6f\n", max_q4k_err);
+        ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(go);
+        free(w_raw); free(xq); free(ref_q); free(gpu_q);
+        if (max_q4k_err > 1e-3f) { fprintf(stderr, "test_qwen4_dual_tier: Q4_K FAILED\n"); return 1; }
+    }
+
     printf("test_qwen4_dual_tier: OK\n");
     return 0;
 }

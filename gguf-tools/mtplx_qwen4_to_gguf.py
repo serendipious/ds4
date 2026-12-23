@@ -388,7 +388,9 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
     has_mtp = store.has("mtp.fc_embedding.weight") and not args.no_mtp
     n_out_layers = N_TRUNK + (1 if has_mtp else 0)
     down_t = T_MXFP4 if (args.down == "mxfp4" or (FF_EXP % 256 != 0)) else T_Q4_K
-    dense_t = T_Q4_0 if args.dense == "q4_0" else T_Q8_0
+    dense_t = T_Q4_K if args.dense == "q4_k" else (T_Q4_0 if args.dense == "q4_0" else T_Q8_0)
+    sh_down_t = T_Q8_0 if (dense_t == T_Q4_K and (FF_EXP % 256 != 0)) else dense_t
+    eh_t = T_Q8_0 if dense_t == T_Q4_K else dense_t
     head_t = T_Q4_0 if (args.dense == "q4_0" and args.head_q4) else T_Q8_0
     hc_t = T_F16
 
@@ -549,7 +551,7 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
             e = store.load_f32("mtp.fc_embedding", in_dim=E)  # [2048, 2048]
             h = store.load_f32("mtp.fc_hidden", in_dim=E)     # [2048, 2048]
             cat = np.concatenate([e, h], axis=1)               # [2048, 4096]
-            return q.pack(cat, dense_t)
+            return q.pack(cat, eh_t)
         return _run
 
     # Global tensors
@@ -609,7 +611,7 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
             add(B + "ffn_down_exps.weight", down_t, [FF_EXP, E, N_EXP], plain(P + "mlp.switch_mlp.down_proj", down_t, FF_EXP))
         add(B + "ffn_gate_shexp.weight", dense_t, [E, FF_EXP], plain(P + "mlp.shared_expert.gate_proj", dense_t, E))
         add(B + "ffn_up_shexp.weight", dense_t, [E, FF_EXP], plain(P + "mlp.shared_expert.up_proj", dense_t, E))
-        add(B + "ffn_down_shexp.weight", dense_t, [FF_EXP, E], plain(P + "mlp.shared_expert.down_proj", dense_t, FF_EXP))
+        add(B + "ffn_down_shexp.weight", sh_down_t, [FF_EXP, E], plain(P + "mlp.shared_expert.down_proj", sh_down_t, FF_EXP))
         add(B + "ffn_gate_inp_shexp.weight", T_F32, [E], flat_f32(P + "mlp.shared_expert_gate", E))
 
     # MTP layer 40
@@ -642,10 +644,10 @@ def convert_qwen4_35b(args: argparse.Namespace) -> None:
         add(C + "ffn_down_exps.weight", down_t, [FF_EXP, E, N_EXP], plain(M + "mlp.switch_mlp.down_proj", down_t, FF_EXP))
         add(C + "ffn_gate_shexp.weight", dense_t, [E, FF_EXP], plain(M + "mlp.shared_expert.gate_proj", dense_t, E))
         add(C + "ffn_up_shexp.weight", dense_t, [E, FF_EXP], plain(M + "mlp.shared_expert.up_proj", dense_t, E))
-        add(C + "ffn_down_shexp.weight", dense_t, [FF_EXP, E], plain(M + "mlp.shared_expert.down_proj", dense_t, FF_EXP))
+        add(C + "ffn_down_shexp.weight", sh_down_t, [FF_EXP, E], plain(M + "mlp.shared_expert.down_proj", sh_down_t, FF_EXP))
         add(C + "ffn_gate_inp_shexp.weight", T_F32, [E], flat_f32(M + "mlp.shared_expert_gate", E))
 
-        add(C + "nextn.eh_proj.weight", dense_t, [2 * E, E], eh_proj())
+        add(C + "nextn.eh_proj.weight", eh_t, [2 * E, E], eh_proj())
         # pre_fc_norm_embedding & pre_fc_norm_hidden ship raw zero-centered in mtp.safetensors -> fold +1
         add(C + "nextn.enorm.weight", T_F32, [E], plain("mtp.pre_fc_norm_embedding", T_F32, add_one=True))
         add(C + "nextn.hnorm.weight", T_F32, [HC_DIM], plain("mtp.pre_fc_norm_hidden", T_F32, add_one=True))
@@ -703,7 +705,7 @@ def main() -> None:
     ap.add_argument("--src", required=True, help="Local MTPLX Qwen4-35B-A3B model directory")
     ap.add_argument("--out", required=True, help="Output DS4 GGUF path")
     ap.add_argument("--down", choices=["q4_k", "mxfp4"], default="q4_k")
-    ap.add_argument("--dense", choices=["q8_0", "q4_0"], default="q8_0")
+    ap.add_argument("--dense", choices=["q8_0", "q4_0", "q4_k"], default="q8_0")
     ap.add_argument("--head-q4", action="store_true", help="Also pack token_embd + lm_head as Q4_0 when --dense q4_0")
     ap.add_argument("--no-mtp", action="store_true")
     ap.add_argument("--overwrite", action="store_true")

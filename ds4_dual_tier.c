@@ -82,6 +82,8 @@ struct ds4_dual_tier {
 
     uint32_t  prefill_warm_k;
     uint32_t  decode_promote_k;
+    uint32_t  decode_global_budget;
+    uint32_t  decode_promote_every;
     bool      prefill_sync;
     bool      disable_promote;
 
@@ -380,12 +382,15 @@ ds4_dual_tier *ds4_dual_tier_open(const char *dir) {
     }
 
     /* Default 80 hot slots/layer (9.89 GiB) -> total RSS ~34.2 GiB (5.8 GiB under 40 GiB!).
-     * Prefill warms top-48 prompt experts synchronously on Turn 1 (subsequent turns
-     * only read delta); decode_promote_k=0 keeps decode free of NVMe DMA contention. */
-    dt->hot_slots        = dt_env_u32("DS4_DUAL_TIER_HOT_SLOTS", 80u, 0u, dt->n_experts);
-    dt->prefill_warm_k   = dt_env_u32("DS4_DUAL_TIER_PREFILL_WARM_K", 48u, 0u, dt->hot_slots);
-    dt->decode_promote_k = dt_env_u32("DS4_DUAL_TIER_PROMOTE_MAX", 0u, 0u, dt->hot_slots);
-    dt->prefill_sync     = dt_env_u32("DS4_DUAL_TIER_PREFILL_SYNC", 1u, 0u, 1u) != 0u;
+     * Prefill warms top-48 prompt experts synchronously on Turn 1; decode_global_budget=0
+     * avoids NVMe DMA contention during decode (override via DS4_DUAL_TIER_HOT_SLOTS=96
+     * + PREFILL_WARM_K=64 for ~36.2 GiB RSS and even higher hit rate). */
+    dt->hot_slots            = dt_env_u32("DS4_DUAL_TIER_HOT_SLOTS", 96u, 0u, dt->n_experts);
+    dt->prefill_warm_k       = dt_env_u32("DS4_DUAL_TIER_PREFILL_WARM_K", 64u, 0u, dt->hot_slots);
+    dt->decode_promote_k     = dt_env_u32("DS4_DUAL_TIER_PROMOTE_MAX", 0u, 0u, dt->hot_slots);
+    dt->decode_global_budget = dt_env_u32("DS4_DUAL_TIER_DECODE_BUDGET", 0u, 0u, 256u);
+    dt->decode_promote_every = dt_env_u32("DS4_DUAL_TIER_DECODE_EVERY", 2u, 1u, 32u);
+    dt->prefill_sync         = dt_env_u32("DS4_DUAL_TIER_PREFILL_SYNC", 1u, 0u, 1u) != 0u;
     dt->disable_promote  = (dt->hot_slots == 0u) || (dt_env_u32("DS4_DUAL_TIER_SHADOW_ONLY", 0u, 0u, 1u) != 0u);
     dt->n_workers        = dt_env_u32("DS4_DUAL_TIER_WORKERS", 12u, 1u, 32u);
 
@@ -597,10 +602,19 @@ void ds4_dual_tier_post_step(ds4_dual_tier *dt, uint32_t n_tokens) {
     }
 
     const bool is_prefill = (n_tokens >= 32u);
-    const uint32_t budget = dt->disable_promote ? 0u : (is_prefill ? dt->prefill_warm_k : dt->decode_promote_k);
+    const bool do_global_decode = !is_prefill && !dt->disable_promote &&
+        dt->decode_promote_k == 0u && dt->decode_global_budget > 0u &&
+        (dt->step % dt->decode_promote_every) == 0u && dt->inflight_jobs == 0u;
+    const uint32_t budget = dt->disable_promote ? 0u :
+        (is_prefill ? dt->prefill_warm_k :
+         (dt->decode_promote_k > 0u ? dt->decode_promote_k : (do_global_decode ? 2u : 0u)));
     uint32_t queued_any = 0u;
+    uint32_t global_rem = do_global_decode ? dt->decode_global_budget : UINT32_MAX;
 
-    for (uint32_t il = 0; il < dt->n_layers; il++) {
+    const uint32_t il_start = do_global_decode
+        ? (uint32_t)(((dt->step / dt->decode_promote_every) * 8u) % dt->n_layers) : 0u;
+    for (uint32_t li = 0; li < dt->n_layers; li++) {
+        const uint32_t il = (il_start + li) % dt->n_layers;
         dt_layer *ly = &dt->layers[il];
         uint32_t *hist = dt->hit_hist + (uint64_t)il * DT_MAX_EXPERTS;
 
@@ -661,7 +675,7 @@ void ds4_dual_tier_post_step(ds4_dual_tier *dt, uint32_t n_tokens) {
         }
 
         for (uint32_t i = 0; i < take; i++) {
-            if (dt->job_count >= DT_JOB_CAP) break;
+            if (dt->job_count >= DT_JOB_CAP || global_rem == 0u) break;
             const uint32_t eid = cands[i].eid;
             const uint32_t eid_score = cands[i].score;
 
@@ -709,6 +723,7 @@ void ds4_dual_tier_post_step(ds4_dual_tier *dt, uint32_t n_tokens) {
             dt->job_count++;
             dt->inflight_jobs++;
             queued_any++;
+            if (global_rem != UINT32_MAX) global_rem--;
         }
     }
 

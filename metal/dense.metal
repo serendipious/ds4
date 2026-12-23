@@ -758,22 +758,23 @@ void kernel_mul_mv_q8_0_f32_rows_tok_impl(
         FOR_UNROLL (short row = 0; row < NR0; ++row) sumf[t][row] = 0.f;
     }
     for (int ib = ib0; ib < nb; ib += NSG*NQ) {
-        float yl[NT][NQ];
+        float4 y0[NT], y1[NT];
         FOR_UNROLL (short t = 0; t < NT; ++t) {
             device const float * yb = (device const float *) (src1 + (uint64_t)min(t0 + t, args.ne11 - 1)*args.nb11) +
                 ib*QK8_0 + il*NQ;
-            FOR_UNROLL (short i = 0; i < NQ; ++i) yl[t][i] = yb[i];
+            y0[t] = *(device const float4 *)yb;
+            y1[t] = *(device const float4 *)(yb + 4);
         }
         FOR_UNROLL (short row = 0; row < NR0; ++row) {
             device const int8_t * qs = ax[row][ib].qs + il*NQ;
             const float d = ax[row][ib].d;
-            float q[NQ];
-            FOR_UNROLL (short i = 0; i < NQ; ++i) q[i] = qs[i];
+            const packed_char4 c0 = *(device const packed_char4 *)qs;
+            const packed_char4 c1 = *(device const packed_char4 *)(qs + 4);
+            const float4 q0 = float4((float)c0.x, (float)c0.y, (float)c0.z, (float)c0.w);
+            const float4 q1 = float4((float)c1.x, (float)c1.y, (float)c1.z, (float)c1.w);
             FOR_UNROLL (short t = 0; t < NT; ++t) {
-                float sumq = 0.f;
-                FOR_UNROLL (short i = 0; i < NQ; ++i) {
-                    sumq += q[i] * yl[t][i];
-                }
+                const float sumq = ((q0.x * y0[t].x + q0.y * y0[t].y) + (q0.z * y0[t].z + q0.w * y0[t].w))
+                                 + ((q1.x * y1[t].x + q1.y * y1[t].y) + (q1.z * y1[t].z + q1.w * y1[t].w));
                 sumf[t][row] += sumq*d;
             }
         }
@@ -799,7 +800,37 @@ kernel void NAME( \
     kernel_mul_mv_q8_0_f32_rows_tok_impl<NR0, NT>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); \
 }
 DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_rows8_tok2, 8, 2)
+DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_rows4_tok2, 4, 2)
+DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_rows4_tok3, 4, 3)
+DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_rows4_tok4, 4, 4)
 #undef DS4_MUL_MV_Q8_0_ROWS_TOK
+
+#define DS4_QWEN4_Q8_CONCAT_ROWS_TOK(NAME, NR0, NT) \
+[[host_name(#NAME)]] \
+kernel void NAME( \
+        constant ds4_metal_args_mul_mv & args0, \
+        constant ds4_metal_args_mul_mv & args1, \
+        device const char * src0_0, \
+        device const char * src0_1, \
+        device const char * src1, \
+        device       char * dst0, \
+        device       char * dst1, \
+        threadgroup  char * shmem [[threadgroup(0)]], \
+        uint3  tgpig[[threadgroup_position_in_grid]], \
+        ushort tiisg[[thread_index_in_simdgroup]], \
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) { \
+    const uint n0 = (uint)args0.ne01 / (uint)(NR0); \
+    if (tgpig.x < n0) { \
+        kernel_mul_mv_q8_0_f32_rows_tok_impl<NR0, NT>(args0, src0_0, src1, dst0, shmem, tgpig, tiisg, sgitg); \
+    } else { \
+        uint3 g1 = uint3(tgpig.x - n0, tgpig.y, tgpig.z); \
+        kernel_mul_mv_q8_0_f32_rows_tok_impl<NR0, NT>(args1, src0_1, src1, dst1, shmem, g1, tiisg, sgitg); \
+    } \
+}
+DS4_QWEN4_Q8_CONCAT_ROWS_TOK(kernel_qwen4_q8_concat_rows4_tok2, 4, 2)
+DS4_QWEN4_Q8_CONCAT_ROWS_TOK(kernel_qwen4_q8_concat_rows4_tok3, 4, 3)
+DS4_QWEN4_Q8_CONCAT_ROWS_TOK(kernel_qwen4_q8_concat_rows4_tok4, 4, 4)
+#undef DS4_QWEN4_Q8_CONCAT_ROWS_TOK
 
 #define DS4_MUL_MV_Q8_0_ROWS_SEQ(NAME, NR0, ...) \
 [[host_name(#NAME)]] \

@@ -460,6 +460,72 @@ int ds4_gpu_qwen4_batch_mm_q8_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t weight_offset,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
+int ds4_gpu_qwen4_batch_mm_q4k_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
+int ds4_gpu_qwen4_matmul_q4_k_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint64_t n_tok);
+int ds4_gpu_qwen4_embed_from_id_q8_tensor(
+        ds4_gpu_tensor *dst, const ds4_gpu_tensor *id_buf,
+        const void *model_map, uint64_t model_size, uint64_t emb_offset,
+        uint32_t emb_dim, uint32_t n_vocab);
+
+/* DFlash2 block drafter GPU operations (Qwen4-35B-A3B). */
+struct ds4_dflash;
+int  ds4_gpu_qwen4_dflash_init(const struct ds4_dflash *df);
+void ds4_gpu_qwen4_dflash_release(const struct ds4_dflash *df);
+int  ds4_gpu_qwen4_dflash_tap_copy(ds4_gpu_tensor *taps, const ds4_gpu_tensor *mixed,
+                                   uint32_t n_tokens, uint32_t emb_dim,
+                                   uint32_t n_taps, uint32_t tap_idx);
+int  ds4_gpu_qwen4_dflash_matmul_q8(ds4_gpu_tensor *out, const struct ds4_dflash *df,
+                                    uint64_t w_off, uint32_t in_dim, uint32_t out_dim,
+                                    const ds4_gpu_tensor *x, uint32_t n_tok);
+int  ds4_gpu_qwen4_moe_build_lists_compact_tensor(
+        ds4_gpu_tensor *lists, ds4_gpu_tensor *counts,
+        ds4_gpu_tensor *active_experts, ds4_gpu_tensor *indirect_args,
+        const ds4_gpu_tensor *selected, uint32_t n_tokens, uint32_t n_slots,
+        uint32_t n_expert, uint32_t list_cap, uint32_t grid_x_mid, uint32_t grid_x_down);
+int  ds4_gpu_qwen4_moe_mid_q4k_compact_tensor(
+        ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *active_experts,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const ds4_gpu_tensor *indirect_args, uint32_t list_cap,
+        const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset,
+        uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
+        uint32_t in_dim, uint32_t ff_dim);
+int  ds4_gpu_qwen4_moe_down_q4k_compact_tensor(
+        ds4_gpu_tensor *part, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *active_experts,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const ds4_gpu_tensor *indirect_args, uint32_t list_cap,
+        const void *model_map, uint64_t model_size, uint64_t down_offset,
+        uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
+        uint32_t ff_dim, uint32_t out_dim);
+int  ds4_gpu_qwen4_dflash_rmsnorm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+                                  const struct ds4_dflash *df, uint64_t w_off,
+                                  uint32_t n_tokens, uint32_t dim, float eps);
+int  ds4_gpu_qwen4_dflash_gated_conv(ds4_gpu_tensor *out, const ds4_gpu_tensor *in,
+                                     const struct ds4_dflash *df, uint64_t base_off,
+                                     const ds4_gpu_tensor *kern, uint32_t n_tokens,
+                                     uint32_t dim, uint32_t group_sz, uint32_t side,
+                                     uint32_t add_res);
+int  ds4_gpu_qwen4_dflash_qk_rope(ds4_gpu_tensor *out_qk, ds4_gpu_tensor *ring_k,
+                                  ds4_gpu_tensor *ring_v, const ds4_gpu_tensor *in_qk,
+                                  const ds4_gpu_tensor *in_v, const struct ds4_dflash *df,
+                                  uint64_t norm_off, uint32_t n_tokens, uint32_t n_heads,
+                                  uint32_t pos0, uint32_t ring_cap, uint32_t write_ring,
+                                  float eps, float rope_theta);
+int  ds4_gpu_qwen4_dflash_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *Q,
+                               const ds4_gpu_tensor *ring_k, const ds4_gpu_tensor *ring_v,
+                               const ds4_gpu_tensor *blk_k, const ds4_gpu_tensor *blk_v,
+                               uint32_t n_tokens, uint32_t n_heads, uint32_t n_kv_heads,
+                               uint32_t pos0, uint32_t ring_start, uint32_t ring_end,
+                               uint32_t ring_cap, uint32_t window, float scale);
+int  ds4_gpu_qwen4_dflash_top16(ds4_gpu_tensor *out_ids, ds4_gpu_tensor *out_vals,
+                                ds4_gpu_tensor *tmp_ids, ds4_gpu_tensor *tmp_vals,
+                                const ds4_gpu_tensor *logits, uint32_t n_rows,
+                                uint32_t n_vocab, uint32_t logit_stride);
 uint64_t ds4_gpu_recommended_working_set_size(void);
 uint32_t ds4_gpu_stream_expert_cache_configured_count(void);
 uint32_t ds4_gpu_stream_expert_cache_current_count(void);
@@ -3708,6 +3774,13 @@ int ds4_gpu_qwen4_gdn_scan_tensor(
         uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
         ds4_gpu_tensor *snap_state, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_state, uint32_t snap2_tok);
+int ds4_gpu_qwen4_gdn_scan_snap3_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
+        const ds4_gpu_tensor *a, const ds4_gpu_tensor *b,
+        uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
+        ds4_gpu_tensor *snap_state, uint32_t snap_tok,
+        ds4_gpu_tensor *snap2_state, uint32_t snap2_tok,
+        ds4_gpu_tensor *snap3_state, uint32_t snap3_tok);
 int ds4_gpu_qwen4_gdn_out_tensor(
         ds4_gpu_tensor *o, const ds4_gpu_tensor *z,
         const void *model_map, uint64_t model_size, uint64_t weight_offset,
@@ -3724,6 +3797,13 @@ int ds4_gpu_qwen4_ple_conv_tensor(
         uint32_t weight_type, uint32_t n_tokens, uint32_t n_channels, uint32_t conv_kernel, uint32_t dilation,
         ds4_gpu_tensor *snap_history, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_history, uint32_t snap2_tok);
+int ds4_gpu_qwen4_ple_conv_snap3_tensor(
+        ds4_gpu_tensor *R, const ds4_gpu_tensor *gated, const ds4_gpu_tensor *normed,
+        ds4_gpu_tensor *history, const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint32_t weight_type, uint32_t n_tokens, uint32_t n_channels, uint32_t conv_kernel, uint32_t dilation,
+        ds4_gpu_tensor *snap_history, uint32_t snap_tok,
+        ds4_gpu_tensor *snap2_history, uint32_t snap2_tok,
+        ds4_gpu_tensor *snap3_history, uint32_t snap3_tok);
 /* up to four projections of x in one dispatch; weight types 0 f32, 1 f16,
  * 2 q4_0, 8 q8_0, 30 bf16, 39 mxfp4 */
 int ds4_gpu_qwen4_multi_gemv_tensor(
@@ -3890,6 +3970,30 @@ int ds4_gpu_qwen4_gdn_front_tensor(
         uint32_t weight_type, uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
         uint32_t conv_kernel, uint32_t in_dim, ds4_gpu_tensor *snap_state, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_state, uint32_t snap2_tok);
+int ds4_gpu_qwen4_gdn_front_snap3_tensor(
+        ds4_gpu_tensor *qkv, ds4_gpu_tensor *state, const ds4_gpu_tensor *mixed,
+        ds4_gpu_tensor *ga, ds4_gpu_tensor *gb,
+        const void *model_map, uint64_t model_size, uint64_t conv_offset,
+        uint64_t alpha_offset, uint64_t beta_offset, uint64_t ssm_a_offset, uint64_t dt_bias_offset,
+        uint32_t weight_type, uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
+        uint32_t conv_kernel, uint32_t in_dim, ds4_gpu_tensor *snap_state, uint32_t snap_tok,
+        ds4_gpu_tensor *snap2_state, uint32_t snap2_tok,
+        ds4_gpu_tensor *snap3_state, uint32_t snap3_tok);
+int ds4_gpu_qwen4_conv_stream_ring_tensor(
+        ds4_gpu_tensor *x, ds4_gpu_tensor *state,
+        const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint32_t n_tokens, uint32_t n_channels, uint32_t conv_kernel, bool apply_silu,
+        ds4_gpu_tensor *snap_ring, uint32_t snap_ring_n);
+int ds4_gpu_qwen4_gdn_scan_ring_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
+        const ds4_gpu_tensor *a, const ds4_gpu_tensor *b,
+        uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
+        ds4_gpu_tensor *snap_ring, uint32_t snap_ring_n);
+int ds4_gpu_qwen4_ple_conv_ring_tensor(
+        ds4_gpu_tensor *R, const ds4_gpu_tensor *gated, const ds4_gpu_tensor *normed,
+        ds4_gpu_tensor *history, const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint32_t weight_type, uint32_t n_tokens, uint32_t n_channels, uint32_t conv_kernel, uint32_t dilation,
+        ds4_gpu_tensor *snap_ring, uint32_t snap_ring_n);
 /* Encode one image: patches [n_patches][3*P*P] in 2x2 window order plus the
  * resampled position embedding [n_patches][n_embd]; out receives
  * [n_patches/4][n_out].  Weights are read from the mapped mmproj GGUF. */
